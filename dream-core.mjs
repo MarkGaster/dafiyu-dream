@@ -48,9 +48,29 @@ export function normalizeOptions(opts = {}) {
   }
 }
 
+/**
+ * 段落人称计划。
+ * 首段永远是第一人称（做梦的是我）；狂野度越高，越可能把中间某段换成「在场的他者」视角。
+ * 末段不换——收尾留在第一人称最稳。
+ * @param {string} wildLevel low | mid | high
+ * @param {number} maxSegments 目标段数上限
+ * @param {() => number} rand 注入随机源，便于测试
+ * @returns {('first'|'other')[]}
+ */
+export function planPov(wildLevel, maxSegments, rand = Math.random) {
+  const span = { low: [0, 0], mid: [0, 1], high: [1, 2] }[wildLevel] || [0, 1]
+  const want = span[0] + Math.floor(rand() * (span[1] - span[0] + 1))
+  const plan = new Array(Math.max(1, maxSegments)).fill('first')
+  const slots = []
+  for (let i = 1; i < plan.length - 1; i++) slots.push(i)
+  for (let k = 0; k < want && slots.length; k++) {
+    plan[slots.splice(Math.floor(rand() * slots.length), 1)[0]] = 'other'
+  }
+  return plan
+}
+
 /** 狂野度阈值：单独抽出来才能测，阈值跟着打分公式改时也有回归。 */
-export function pickWild(maxScore, wild = 'auto') {
-  if (WILDS.includes(wild)) return wild
+export function pickWild(maxScore, wild = 'auto') {  if (WILDS.includes(wild)) return wild
   return maxScore >= 0.22 ? 'high' : maxScore >= 0.1 ? 'mid' : 'low'
 }
 
@@ -313,6 +333,8 @@ export function checkDream(dream, len, verbatim = '') {
   if (/^##\s/m.test(dream)) problems.push('出现小标题/编号')
   // 括号旁白是聊天口吻，不是梦
   if (/^\s*[（(][^）)\n]{0,40}[）)]\s*$/m.test(dream)) problems.push('出现括号旁白')
+  // 段首贴标签（如「（她看见的）」）等于把视角切换喊出来，梦不该有提示
+  if (/^\s*[（(][^）)\n]{0,20}[）)]/m.test(dream)) problems.push('段首出现视角标签')
   // 原样片段不许落在最后一段：孤零零贴在结尾，一眼就露馅
   if (verbatim && paras.length && paras[paras.length - 1].includes(verbatim)) problems.push('原样片段落在结尾')
   return { problems, chars, segs }
@@ -364,6 +386,13 @@ export async function generateDream(opts) {
   if (dryRun) return { file: '', dream: '', meta: { candidates: candidates.length, picked, theme }, problems: [], dryRun: true }
   if (!apiKey) throw new Error('缺少 API key')
 
+  // 段落人称计划：首段永远是第一人称；狂野度越高越可能插入「在场他者」视角
+  const povPlan = planPov(wildLevel, len.segments[1])
+  const povLine = povPlan
+    .map((p, i) => `第${i + 1}段${p === 'first' ? '第一人称' : '换成在场另一个人或物的视角'}`)
+    .join('；')
+  log(`人称计划：${povPlan.join(',')}`)
+
   const material = picked.map((p, i) => `${i + 1}. ${p.text.slice(0, 220)}`).join('\n')
   const seedsRes = await chat({
     apiKey, model,
@@ -412,6 +441,7 @@ export async function generateDream(opts) {
     + '- 不许出现「梦见」「象征」「隐喻」这类词\n'
     + '- 「意象」列表里的词只保留感觉，不许把这些词本身写进正文（主题不在此列）\n'
     + '- 结尾停在一句话上，不总结、不升华\n'
+    + `- 段落人称：${povLine}。写不到那么多段就按顺序截取；换成他者视角的那一段，用在场的人或物的眼睛看同一件事，**不许写成全知旁白**，不许出现「他不知道的是」「而与此同时」这类句子，切换处不加过渡、不作解释，**也不许用「（她看见的）」「（从另一边）」这类括号标签提示切换**\n`
     + `- 狂野度：${WILD_RULE[wildLevel]}\n`
     + (verbatim ? `- 有一句话要一字不改地嵌进去，而且必须**自然长在句子里**（不要单独成段、不要放结尾）：「${verbatim}」\n` : '')
   const user = `意象：${seeds.join('、')}\n\n写这一段梦。`
@@ -451,6 +481,7 @@ export async function generateDream(opts) {
     `theme: ${theme}`,
     `length: ${length}`,
     `wild: ${wildLevel}`,
+    `pov: ${JSON.stringify(povPlan.join(','))}`,
     'rating: 0',
     `seed: ${seed}`,
     ...(isDraft ? ['status: draft', `problems: "${report.problems.join('；').replace(/"/g, '')}"`] : []),
